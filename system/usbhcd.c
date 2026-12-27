@@ -83,7 +83,9 @@ static const hcd_methods_t methods = {
     .bulk_transfer       = NULL,
     .reset_bulk_ep       = NULL,
     .scan_for_msd        = NULL,
-    .release_msd         = NULL
+    .release_msd         = NULL,
+    .net_send            = NULL,
+    .net_pending         = NULL
 };
 
 // All entries in this array must be initialised in order to generate the necessary relocation records.
@@ -117,6 +119,13 @@ static int usb_msd_hcd_idx = -1;
 static bool      usb_msd_found_by_rescan = false;
 static uintptr_t usb_msd_heap_mark       = 0;
 
+// The network card in usb_net. The index has the same reason as usb_msd_hcd_idx.
+static usb_ep_t usb_net_ep;
+static int      usb_net_hcd_idx = -1;
+
+// Keyboard polling on the master CPU and error lines sent by other CPUs share the event ring.
+static volatile int usb_poll_lock = 0;
+
 //------------------------------------------------------------------------------
 // Public Variables
 //------------------------------------------------------------------------------
@@ -126,6 +135,8 @@ usb_init_options_t usb_init_options = USB_DEFAULT_INIT;
 bool usb_mass_storage_found = false;
 
 char usb_msd_name[64] = "";
+
+usb_net_t usb_net = { 0 };
 
 //------------------------------------------------------------------------------
 // Macro Functions
@@ -164,14 +175,21 @@ static usb_endpoint_desc_t *find_hub_endpoint_descriptor(const uint8_t *desc_buf
     return NULL;
 }
 
+// USB3 hubs are only needed to reach a network card. Without one they are handled as before.
+static bool is_usb3_hub(const usb_ep_t *ep0)
+{
+    return usb_net.subclass != 0 && ep0->device_speed == USB_SPEED_SUPER;
+}
+
 static bool build_hub_info(const usb_hcd_t *hcd, const usb_hub_t *parent, int port_num, const usb_ep_t *ep0,
                            usb_hub_t *hub, usb_ep_t *ep1)
 {
     usb_setup_pkt_t setup_pkt;
     usb_hub_desc_t  hub_desc;
 
+    int desc_type = is_usb3_hub(ep0) ? HUB_DESC_DEVICE_SS : HUB_DESC_DEVICE;
     build_setup_packet(&setup_pkt, USB_REQ_FROM_DEVICE | USB_REQ_CLASS, HUB_GET_DESCRIPTOR,
-                                   HUB_DESC_DEVICE << 8, 0, sizeof(hub_desc));
+                                   desc_type << 8, 0, sizeof(hub_desc));
     if (!hcd->methods->get_data_request(hcd, ep0, &setup_pkt, &hub_desc, sizeof(hub_desc))) {
         return false;
     }
@@ -497,6 +515,149 @@ static bool check_for_usb_msd(const usb_hcd_t *hcd, const usb_ep_t *ep0, usb_spe
     return true;
 }
 
+typedef struct __attribute__((packed)) {
+    uint16_t    length;
+    uint16_t    formats;
+    uint32_t    ntb_in_max_size;
+    uint16_t    ndp_in_divisor;
+    uint16_t    ndp_in_remainder;
+    uint16_t    ndp_in_align;
+    uint16_t    reserved;
+    uint32_t    ntb_out_max_size;
+    uint16_t    ndp_out_divisor;
+    uint16_t    ndp_out_remainder;
+    uint16_t    ndp_out_align;
+    uint16_t    ntb_out_max_datagrams;
+} ncm_parameters_t;
+
+typedef struct {
+    uint8_t     mac_str;            // string descriptor index
+    uint8_t     control_ifc;
+    uint8_t     data_ifc;
+    uint8_t     alt_setting;
+    uint8_t     endpoint_num;
+    uint16_t    max_packet_size;
+} cdc_net_info_t;
+
+static bool get_net_info_from_descriptors(const uint8_t *desc_buffer, int desc_length, int subclass, cdc_net_info_t *info)
+{
+    bool in_control = false;
+    bool in_data    = false;
+
+    memset(info, 0, sizeof(*info));
+
+    const uint8_t *curr_ptr = desc_buffer + sizeof(usb_config_desc_t);
+    const uint8_t *tail_ptr = desc_buffer + desc_length;
+    while (curr_ptr < tail_ptr) {
+        const usb_desc_header_t *header = (const usb_desc_header_t *)curr_ptr;
+        const uint8_t *next_ptr = curr_ptr + header->length;
+
+        if (next_ptr < (curr_ptr + 2) || next_ptr > tail_ptr) break;
+
+        if (header->type == USB_DESC_INTERFACE && header->length == sizeof(usb_interface_desc_t)) {
+            const usb_interface_desc_t *ifc = (const usb_interface_desc_t *)curr_ptr;
+            in_control = ifc->class == USB_CLASS_CDC && ifc->subclass == subclass;
+            in_data    = ifc->class == USB_CLASS_CDC_DATA && info->mac_str != 0;
+            if (in_control) {
+                info->control_ifc = ifc->interface_num;
+            }
+            if (in_data) {
+                info->data_ifc    = ifc->interface_num;
+                info->alt_setting = ifc->alt_setting;
+            }
+        } else if (in_control && header->type == CDC_CS_INTERFACE && header->length >= 13 && curr_ptr[2] == CDC_ETHERNET) {
+            info->mac_str = curr_ptr[3];
+        } else if (in_data && header->type == USB_DESC_ENDPOINT && header->length == sizeof(usb_endpoint_desc_t)) {
+            const usb_endpoint_desc_t *endpoint = (const usb_endpoint_desc_t *)curr_ptr;
+            if ((endpoint->attributes & 0x3) == 0x02 && !(endpoint->address & 0x80)) {
+                info->endpoint_num    = endpoint->address & 0xf;
+                info->max_packet_size = endpoint->max_packet_size;
+                return info->max_packet_size != 0;
+            }
+        }
+        curr_ptr = next_ptr;
+    }
+    return false;
+}
+
+static bool is_wanted_mac(const char *text)
+{
+    for (int i = 0; i < 12; i++) {
+        char c = text[i] >= 'A' && text[i] <= 'F' ? text[i] - 'A' + 'a' : text[i];
+        int nibble = (usb_net.mac[i / 2] >> (i % 2 ? 0 : 4)) & 0xf;
+        if (c != (nibble < 10 ? '0' + nibble : 'a' + nibble - 10)) return false;
+    }
+    return text[12] == '\0';
+}
+
+static bool check_for_usb_net(const usb_hcd_t *hcd, const usb_ep_t *ep0, int port_num, uint8_t num_configs,
+                              uint16_t vendor_id, uint16_t product_id)
+{
+    if (!usb_net_missing() || hcd->methods->net_send == NULL) {
+        return false;
+    }
+
+    cdc_net_info_t info;
+    int config_num = 0;
+    for (int cfg_idx = 0; cfg_idx < num_configs && config_num == 0; cfg_idx++) {
+        config_num = get_configuration_descriptors(hcd, ep0, cfg_idx);
+        if (config_num != 0
+        &&  !get_net_info_from_descriptors(hcd->ws->data_buffer, hcd->ws->data_length, usb_net.subclass, &info)) {
+            config_num = 0;
+        }
+    }
+    if (config_num == 0) return false;
+
+    char mac_text[16];
+    fetch_usb_string(hcd, ep0, info.mac_str, mac_text, sizeof(mac_text));
+    if (!is_wanted_mac(mac_text)) return false;
+
+    if (!configure_device(hcd, ep0, config_num)) return false;
+
+    usb_setup_pkt_t setup_pkt;
+    if (usb_net.subclass == USB_NET_NCM) {
+        // Defaults for cards that don't answer: what the specification allows for every card.
+        usb_net.ndp_align       = 4;
+        usb_net.frame_divisor   = 4;
+        usb_net.frame_remainder = 0;
+        ncm_parameters_t *params = (ncm_parameters_t *)hcd->ws->data_buffer;
+        build_setup_packet(&setup_pkt, USB_REQ_FROM_INTERFACE | USB_REQ_CLASS, NCM_GET_NTB_PARAMETERS, 0, info.control_ifc, sizeof(*params));
+        if (hcd->methods->get_data_request(hcd, ep0, &setup_pkt, params, sizeof(*params))
+        &&  params->ndp_out_align >= 4 && params->ndp_out_align <= 64
+        &&  params->ndp_out_divisor > 0 && params->ndp_out_divisor <= 64) {
+            usb_net.ndp_align       = params->ndp_out_align;
+            usb_net.frame_divisor   = params->ndp_out_divisor;
+            usb_net.frame_remainder = params->ndp_out_remainder % params->ndp_out_divisor;
+        }
+    }
+
+    if (info.alt_setting != 0) {
+        build_setup_packet(&setup_pkt, USB_REQ_TO_INTERFACE, USB_SET_INTERFACE, info.alt_setting, info.data_ifc, 0);
+        if (!hcd->methods->setup_request(hcd, ep0, &setup_pkt)) return false;
+    }
+
+    // Optional for NCM cards. The frames received are never fetched, so ask for as few as possible.
+    build_setup_packet(&setup_pkt, USB_REQ_TO_INTERFACE | USB_REQ_CLASS, CDC_SET_PACKET_FILTER, CDC_PACKET_DIRECTED, info.control_ifc, 0);
+    (void)hcd->methods->setup_request(hcd, ep0, &setup_pkt);
+
+    usb_ep_t ep = *ep0;
+    ep.interface_num   = info.data_ifc;
+    ep.endpoint_num    = info.endpoint_num;
+    ep.max_packet_size = info.max_packet_size;
+    if (!hcd->methods->configure_bulk_ep(hcd, &ep, 2 * ep.endpoint_num, true)) return false;
+    ep.driver_data = *(uintptr_t *)hcd->ws->data_buffer;
+
+    usb_net_ep              = ep;
+    usb_net_hcd_idx         = hcd - hcd_list;
+    usb_net.vendor_id       = vendor_id;
+    usb_net.product_id      = product_id;
+    usb_net.max_packet_size = info.max_packet_size;
+    usb_net.found           = true;
+
+    print_usb_info(" Network card %04x:%04x found on port %i", (uintptr_t)vendor_id, (uintptr_t)product_id, port_num);
+    return true;
+}
+
 static bool scan_hub_ports(const usb_hcd_t *hcd, const usb_hub_t *hub, int *num_devices,
                            usb_ep_t keyboards[], int max_keyboards, int *num_keyboards)
 {
@@ -516,17 +677,24 @@ static bool scan_hub_ports(const usb_hcd_t *hcd, const usb_hub_t *hub, int *num_
 
     usleep(100*MILLISEC);  // USB maximum device attach time.
 
+    // The links behind a USB3 hub are trained again after the hub has been reset.
+    bool usb3_hub = is_usb3_hub(hub->ep0);
+    uint32_t port_powered = usb3_hub ? HUB_PORT_POWERED_SS : HUB_PORT_POWERED;
+    if (usb3_hub) {
+        usleep(300*MILLISEC);
+    }
+
     // Scan the ports, looking for hubs and keyboards.
     for (int port_num = 1; port_num <= hub->num_ports; port_num++) {
         // If we've filled the keyboard info table and found a USB drive, abort now.
-        if (*num_keyboards >= max_keyboards && usb_mass_storage_found) break;
+        if (*num_keyboards >= max_keyboards && usb_mass_storage_found && !usb_net_missing()) break;
 
         uint32_t port_status;
 
         get_hub_port_status(hcd, hub, port_num, &port_status);
 
         // Check the port is powered up.
-        if (~port_status & HUB_PORT_POWERED) continue;
+        if (~port_status & port_powered) continue;
 
         // Check if anything is connected to this port.
         if (~port_status & HUB_PORT_CONNECTED) continue;
@@ -573,8 +741,11 @@ static bool scan_hub_ports(const usb_hcd_t *hcd, const usb_hub_t *hub, int *num_
         if (hub->quirks & USB_HUB_DONT_DISABLE_PORTS) continue;
 
         // If we didn't find any keyboards, we can disable the port and release the slot.
-        build_setup_packet(&setup_pkt, USB_REQ_TO_HUB_PORT | USB_REQ_CLASS, HUB_CLR_FEATURE, HUB_PORT_ENABLE, port_num, 0);
-        (void)hcd->methods->setup_request(hcd, hub->ep0, &setup_pkt);
+        // USB3 hubs don't have this request.
+        if (!usb3_hub) {
+            build_setup_packet(&setup_pkt, USB_REQ_TO_HUB_PORT | USB_REQ_CLASS, HUB_CLR_FEATURE, HUB_PORT_ENABLE, port_num, 0);
+            (void)hcd->methods->setup_request(hcd, hub->ep0, &setup_pkt);
+        }
 
         if (hcd->methods->release_slot) {
             (void)hcd->methods->release_slot(hcd, device_id);
@@ -1091,6 +1262,14 @@ bool find_attached_usb_keyboards(const usb_hcd_t *hcd, const usb_hub_t *hub, int
         if (!configure_device(hcd, &ep0, config_num)) {
             return false;
         }
+        if (is_usb3_hub(&ep0)) {
+            // The hub needs its depth to find its part of the route string.
+            usb_setup_pkt_t setup_pkt;
+            build_setup_packet(&setup_pkt, USB_REQ_TO_DEVICE | USB_REQ_CLASS, HUB_SET_DEPTH, new_hub.level - 1, 0, 0);
+            if (!hcd->methods->setup_request(hcd, &ep0, &setup_pkt)) {
+                return false;
+            }
+        }
         if (hcd->methods->configure_hub_ep) {
             if (!hcd->methods->configure_hub_ep(hcd, &ep1, &new_hub)) {
                 return false;
@@ -1108,9 +1287,10 @@ bool find_attached_usb_keyboards(const usb_hcd_t *hcd, const usb_hub_t *hub, int
         get_keyboard_info_from_descriptors(hcd->ws->data_buffer, hcd->ws->data_length,
                                            keyboards, max_keyboards, &new_num_keyboards);
         if (new_num_keyboards == old_num_keyboards) {
-            // No keyboard interfaces found, check for mass storage.
+            // No keyboard interfaces found, check for mass storage and the network card.
             return check_for_usb_msd(hcd, &ep0, device_speed, device_id, port_num,
-                                     config_num, num_configs, product_str_index);
+                                     config_num, num_configs, product_str_index)
+                || check_for_usb_net(hcd, &ep0, port_num, num_configs, vendor_id, product_id);
         }
         if (!configure_device(hcd, &ep0, config_num)) {
             return false;
@@ -1249,7 +1429,21 @@ void find_usb_keyboards(bool pause_if_none)
 #endif
 }
 
-uint8_t get_usb_keycode(void)
+static bool lock_usb_polling(int max_tries)
+{
+    while (__sync_lock_test_and_set(&usb_poll_lock, 1)) {
+        if (--max_tries <= 0) return false;
+        usleep(10);
+    }
+    return true;
+}
+
+static void unlock_usb_polling(void)
+{
+    __sync_lock_release(&usb_poll_lock);
+}
+
+static uint8_t poll_usb_keycode(void)
 {
     for (int i = 0; i < num_hcd; i++) {
         const usb_hcd_t *hcd = &hcd_list[i];
@@ -1263,6 +1457,34 @@ uint8_t get_usb_keycode(void)
         }
     }
     return 0;
+}
+
+uint8_t get_usb_keycode(void)
+{
+    // Another CPU is busy with the event ring, any key press will still be there next time.
+    if (!lock_usb_polling(1)) return 0;
+    uint8_t keycode = poll_usb_keycode();
+    unlock_usb_polling();
+    return keycode;
+}
+
+bool usb_net_send(const void *buffer, size_t length)
+{
+    if (!usb_net.found || !lock_usb_polling(50)) return false;
+    const usb_hcd_t *hcd = &hcd_list[usb_net_hcd_idx];
+    bool queued = hcd->methods->net_send(hcd, &usb_net_ep, buffer, length);
+    unlock_usb_polling();
+    return queued;
+}
+
+int usb_net_pending(void)
+{
+    if (!usb_net.found) return -1;
+    if (!lock_usb_polling(50)) return USB_NET_QUEUE;    // treat as busy
+    const usb_hcd_t *hcd = &hcd_list[usb_net_hcd_idx];
+    int pending = hcd->methods->net_pending(hcd);
+    unlock_usb_polling();
+    return pending;
 }
 
 void usb_rearm_keyboards(void)

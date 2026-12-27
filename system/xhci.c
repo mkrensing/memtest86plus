@@ -379,6 +379,12 @@ typedef struct {
     uint8_t             num_msd_slots;
     uint8_t             msd_slot_id[XHCI_MAX_MSD_SLOTS];    // slots left enabled by a rescan
     uint8_t             port_type[XHCI_MAX_PORTS];
+
+    // Transfers queued by net_send().
+    uint8_t             net_slot_id;    // 0 if unused
+    uint8_t             net_ep_id;
+    int8_t              net_pending;
+    bool                net_failed;
 } workspace_t  __attribute__ ((aligned (64)));
 
 //------------------------------------------------------------------------------
@@ -518,11 +524,27 @@ static int event_ep_id(const xhci_trb_t *event)
 
 static int identify_keyboard(workspace_t *ws, int slot_id, int ep_id);
 
+// Accounts for a completed net_send(). Returns false if the event belongs to something else.
+static bool note_net_event(workspace_t *ws, const xhci_trb_t *event)
+{
+    if (ws->net_slot_id == 0 || event_type(event) != XHCI_TRB_TRANSFER_EVENT
+    ||  event_slot_id(event) != ws->net_slot_id || event_ep_id(event) != ws->net_ep_id) return false;
+
+    if (event_cc(event) != XHCI_EVENT_CC_SUCCESS) {
+        ws->net_failed = true;
+    } else if (ws->net_pending > 0) {
+        ws->net_pending--;
+    }
+    return true;
+}
+
 // Records a keyboard completion consumed on behalf of another wait, so that
 // rearm_keyboards() knows which endpoints need a fresh transfer.
 static void note_discarded_event(workspace_t *ws, const xhci_trb_t *event)
 {
     if (event_type(event) != XHCI_TRB_TRANSFER_EVENT) return;
+
+    if (note_net_event(ws, event)) return;
 
     int kbd_idx = identify_keyboard(ws, event_slot_id(event), event_ep_id(event));
     if (kbd_idx >= 0) {
@@ -1157,6 +1179,8 @@ static void poll_keyboards(const usb_hcd_t *hcd)
     while (get_xhci_event(ws, &event)) {
         if (event_type(&event) != XHCI_TRB_TRANSFER_EVENT) continue;
 
+        if (note_net_event(ws, &event)) continue;
+
         // A short packet is normal: the transfer requests a whole packet,
         // but boot protocol reports may be shorter.
         int cc = event_cc(&event);
@@ -1189,6 +1213,29 @@ static void poll_keyboards(const usb_hcd_t *hcd)
         issue_normal_trb(kbd_tr, ws->kbd_xfer[kbd_idx], XHCI_TRB_DIR_IN, ws->kbd_xfer_len[kbd_idx]);
         ring_device_doorbell(ws->db_regs, ws->kbd_slot_id[kbd_idx], ws->kbd_ep_id[kbd_idx]);
     }
+}
+
+static bool net_send(const usb_hcd_t *hcd, const usb_ep_t *ep, const void *buffer, size_t length)
+{
+    workspace_t *ws = (workspace_t *)hcd->ws;
+
+    if (ws->net_failed || ws->net_pending >= USB_NET_QUEUE) return false;
+
+    ws->net_slot_id = ep->device_id;
+    ws->net_ep_id   = 2 * ep->endpoint_num;
+    ws->net_pending++;
+
+    issue_normal_trb((ep_tr_t *)ep->driver_data, buffer, XHCI_TRB_DIR_OUT, length);
+    ring_device_doorbell(ws->db_regs, ws->net_slot_id, ws->net_ep_id);
+    return true;
+}
+
+static int net_pending(const usb_hcd_t *hcd)
+{
+    const workspace_t *ws = (const workspace_t *)hcd->ws;
+
+    poll_keyboards(hcd);    // there is only one event ring
+    return ws->net_failed ? -1 : ws->net_pending;
 }
 
 static bool scan_for_msd(const usb_hcd_t *hcd)
@@ -1298,7 +1345,9 @@ static const hcd_methods_t methods = {
     .bulk_transfer       = bulk_transfer,
     .reset_bulk_ep       = reset_ep,
     .scan_for_msd        = scan_for_msd,
-    .release_msd         = release_msd
+    .release_msd         = release_msd,
+    .net_send            = net_send,
+    .net_pending         = net_pending
 };
 
 //------------------------------------------------------------------------------
@@ -1536,13 +1585,13 @@ bool xhci_probe(uintptr_t base_addr, usb_hcd_t *hcd)
     bool msd_found_before = usb_mass_storage_found;
     for (int port_idx = 0; port_idx < root_hub.num_ports; port_idx++) {
         // If we've filled the keyboard info table, abort now.
-        if (num_keyboards >= MAX_KEYBOARDS && usb_mass_storage_found) break;
+        if (num_keyboards >= MAX_KEYBOARDS && usb_mass_storage_found && !usb_net_missing()) break;
 
         // Skip ports that are neither USB2 or USB3.
         if (!(port_type[port_idx] & (PORT_TYPE_USB2 | PORT_TYPE_USB3))) continue;
 
-        // USB3 ports only need scanning for MSDs.
-        if ((port_type[port_idx] & PORT_TYPE_USB3) && usb_mass_storage_found) continue;
+        // USB3 ports only need scanning for MSDs and network cards.
+        if ((port_type[port_idx] & PORT_TYPE_USB3) && usb_mass_storage_found && !usb_net_missing()) continue;
 
         uint32_t port_status = read32(&op_regs->port_regs[port_idx].sc);
 

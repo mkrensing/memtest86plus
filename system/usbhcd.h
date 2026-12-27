@@ -118,6 +118,8 @@ typedef struct {
     bool    (*reset_bulk_ep)        (usb_hcd_r, const usb_ep_t *, int);
     bool    (*scan_for_msd)         (usb_hcd_r);
     bool    (*release_msd)          (usb_hcd_r);
+    bool    (*net_send)             (usb_hcd_r, const usb_ep_t *, const void *, size_t);
+    int     (*net_pending)          (usb_hcd_r);
 } hcd_methods_t;
 
 /**
@@ -408,5 +410,55 @@ bool usb_save_possible(void);
  * Used by reports.c when the user requests a report save.
  */
 bool usb_scan_for_msd(void);
+
+/**
+ * The USB network card functions a driver can use (CDC subclasses).
+ */
+#define USB_NET_ECM     0x06    // one Ethernet frame per transfer
+#define USB_NET_NCM     0x0d    // frames wrapped in a block
+
+/**
+ * The USB network card to look for during the USB scan. Without it, network
+ * cards are ignored and USB3 hubs are left alone.
+ */
+typedef struct {
+    uint8_t         subclass;       // USB_NET_*, 0 = none wanted
+    uint8_t         mac[6];         // as in the card's CDC Ethernet descriptor
+    bool            found;
+    uint16_t        vendor_id;
+    uint16_t        product_id;
+    uint16_t        max_packet_size;
+    uint16_t        ndp_align;      // NCM: rules for the layout of a block
+    uint16_t        frame_divisor;
+    uint16_t        frame_remainder;
+} usb_net_t;
+
+extern usb_net_t usb_net;
+
+/**
+ * Returns true if the USB scan still has to look for the network card.
+ *
+ * Used internally by the various HCI drivers.
+ */
+static inline bool usb_net_missing(void)
+{
+    return usb_net.subclass != 0 && !usb_net.found;
+}
+
+/**
+ * Queues one bulk transfer to the network card and returns at once. At most
+ * USB_NET_QUEUE transfers can be pending. The buffer must stay unchanged until
+ * the transfer is complete. Returns false if nothing was queued.
+ */
+#define USB_NET_QUEUE   4
+
+bool usb_net_send(const void *buffer, size_t length);
+
+/**
+ * Returns the number of incomplete transfers, or -1 once one has failed (e.g.
+ * the card was unplugged). Never waits for the card. May be called on any CPU;
+ * key presses seen on the way are kept for get_usb_keycode().
+ */
+int usb_net_pending(void);
 
 #endif // USBHCD_H

@@ -268,6 +268,10 @@ recognised:
       preceded by the tag; works with and without `log`
     * MACs, IPs and the VLAN (`0000` = none) are lower case hex digits without
       separators
+    * prefix `ecm,` or `ncm,`: use the USB network card with this MAC through its
+      CDC ECM or CDC NCM function (xHCI controllers only)
+    * on a legacy BIOS boot this also needs `keyboard=both`, as USB is not scanned
+      by default there
   * testlist=*x,y,z*
     * where *x,y,z* is a list of the numerical values of the tests to run.
     * if specified, the initial test configuration is modified such that only the

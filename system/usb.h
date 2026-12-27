@@ -61,6 +61,7 @@
 #define HUB_SET_FEATURE         3
 #define HUB_GET_DESCRIPTOR      6
 #define HUB_SET_DESCRIPTOR      7
+#define HUB_SET_DEPTH           12      // USB3 hubs
 
 // Descriptor types.
 
@@ -71,6 +72,7 @@
 #define USB_DESC_ENDPOINT       5
 
 #define HUB_DESC_DEVICE         0x29
+#define HUB_DESC_DEVICE_SS      0x2a    // USB3 hubs
 
 #define USB_DESC_LANG_EN        0x0409
 
@@ -79,6 +81,16 @@
 #define USB_CLASS_HID           3
 #define USB_CLASS_MASS_STORAGE  8
 #define USB_CLASS_HUB           9
+#define USB_CLASS_CDC           2
+#define USB_CLASS_CDC_DATA      10
+
+// Communications device class (network cards)
+
+#define CDC_CS_INTERFACE        0x24    // descriptor type
+#define CDC_ETHERNET            0x0f    // descriptor subtype
+#define CDC_SET_PACKET_FILTER   0x43
+#define CDC_PACKET_DIRECTED     0x0004
+#define NCM_GET_NTB_PARAMETERS  0x80
 
 // Mass Storage subclass and protocol codes.
 
@@ -97,6 +109,7 @@
 #define HUB_PORT_ENABLED        0x00000002
 #define HUB_PORT_RESETTING      0x00000010
 #define HUB_PORT_POWERED        0x00000100
+#define HUB_PORT_POWERED_SS     0x00000200  // USB3 hubs
 #define HUB_PORT_LOW_SPEED      0x00000200
 #define HUB_PORT_HIGH_SPEED     0x00000400
 

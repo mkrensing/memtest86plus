@@ -28,5 +28,6 @@ typedef struct {
 } netdrv_t;
 
 extern const netdrv_t netdrv_realtek;
+extern const netdrv_t netdrv_usb;
 
 #endif // NETDRV_H

@@ -8,6 +8,7 @@
 
 #include "heap.h"
 #include "pci.h"
+#include "usbhcd.h"
 #include "vmem.h"
 
 #include "string.h"
@@ -25,6 +26,8 @@
 #define SLOT_SIZE       768
 #define MIN_FRAME       60
 
+#define USB_DRIVER      1               // its index in get_driver()
+
 #define MMIO_SIZE       0x20000         // the largest register space a driver needs
 
 //------------------------------------------------------------------------------
@@ -34,7 +37,7 @@
 static char             config[128] = "";
 
 static uint8_t          own_mac[6], own_ip[4], hop_mac[6], dest_ip[4], vlan[2];
-static size_t           tag_offset = 0;     // no pointer, the program relocates itself
+static size_t           tag_offset = 0;     // no pointer, the program relocates itself. 0 = bad parameters
 
 static int              driver = -1;        // index into the list below
 static uintptr_t        dma_page = 0;
@@ -62,6 +65,7 @@ static const netdrv_t *get_driver(int index)
 {
     switch (index) {
       case 0:  return &netdrv_realtek;
+      case 1:  return &netdrv_usb;
       default: return 0;
     }
 }
@@ -195,22 +199,35 @@ void netlog_configure(const char *params)
         i++;
     }
     config[i] = '\0';
+
+    // The USB scan has to know the card, so parse this now.
+    const char *pos = config;
+    int usb_subclass = 0;
+    if (strncmp(pos, "ecm,", 4) == 0) usb_subclass = USB_NET_ECM;
+    if (strncmp(pos, "ncm,", 4) == 0) usb_subclass = USB_NET_NCM;
+    if (usb_subclass != 0) pos += 4;
+    if (!parse_hex(&pos, own_mac, 6) || !parse_hex(&pos, own_ip, 4) || !parse_hex(&pos, hop_mac, 6)
+        || !parse_hex(&pos, dest_ip, 4) || !parse_hex(&pos, vlan, 2)) return;
+    tag_offset = pos - config;
+
+    memcpy(usb_net.mac, own_mac, 6);
+    usb_net.subclass = usb_subclass;
 }
 
 void netlog_start(void)
 {
-    if (config[0] == '\0' || running) return;
-
-    const char *pos = config;
-    if (!parse_hex(&pos, own_mac, 6) || !parse_hex(&pos, own_ip, 4) || !parse_hex(&pos, hop_mac, 6)
-        || !parse_hex(&pos, dest_ip, 4) || !parse_hex(&pos, vlan, 2)) return;
-    tag_offset = pos - config;
+    if (tag_offset == 0 || running) return;
 
     dma_page = heap_alloc(HEAP_TYPE_LM_1, 4096, 4096);
     if (dma_page == 0) return;
     memset((void *)dma_page, 0, 4096);
 
-    running = find_and_start_nic();
+    if (usb_net.subclass != 0) {
+        driver  = USB_DRIVER;
+        running = get_driver(driver)->init(0, 0, dma_page);
+    } else {
+        running = find_and_start_nic();
+    }
 }
 
 bool netlog_is_running(void)
